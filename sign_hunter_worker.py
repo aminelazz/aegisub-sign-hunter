@@ -30,7 +30,8 @@ DEPRECATED_MODEL_PREFIXES = ("gemini-2.5-", "gemini-2.0-", "gemini-1.5-")
 FALLBACK_MODEL = "gemini-helium"
 
 GEMINI_BATCH_SIZE = 40
-MAX_OCR_WIDTH = 1280
+MAX_OCR_WIDTH = 960
+STATIC_FRAME_MAD_THRESHOLD = 1.8
 MIN_OCR_CONFIDENCE = 0.45
 MIN_BOX_SIZE_PX = 8
 MIN_EVENT_FRAMES = 3
@@ -135,10 +136,13 @@ def create_ocr_engine() -> Any:
         "Det.engine_type": EngineType.ONNXRUNTIME,
         "Det.ocr_version": OCRVersion.PPOCRV6,
         "Det.model_type": ModelType.SMALL,
+        "Det.limit_type": "max",
+        "Det.limit_side_len": 736,
         "Rec.engine_type": EngineType.ONNXRUNTIME,
         "Rec.ocr_version": OCRVersion.PPOCRV6,
         "Rec.lang_type": LangRec.JAPAN,
         "Rec.model_type": ModelType.SMALL,
+        "EngineConfig.onnxruntime.enable_cpu_mem_arena": True,
     }
 
     if model_dir is not None:
@@ -605,6 +609,10 @@ def scan_video_for_tracks(
     next_id = 1
     frame_idx = scan_start
     last_reported_pct = -1
+    samples_seen = 0
+    samples_reused = 0
+    prev_gray_thumb: Optional[np.ndarray] = None
+    prev_merged_dets: List[Detection] = []
     scanned_frames = max(1, (scan_end - scan_start + 1)) if scan_end < 10**8 else 0
 
     progress_fn(5, "Scanning video frames for signs...")
@@ -625,25 +633,44 @@ def scan_video_for_tracks(
         if not ok or frame_bgr is None:
             break
 
+        samples_seen += 1
         cropped = frame_bgr[:crop_h, :]
-        if scale < 1.0:
-            ocr_img = cv2.resize(
-                cropped,
-                (max(1, int(round(cropped.shape[1] * scale))), max(1, int(round(cropped.shape[0] * scale)))),
-                interpolation=cv2.INTER_AREA,
-            )
+        # Tiny 160x90 grayscale thumbnail to skip redundant OCR on static anime holds
+        gray_thumb = cv2.cvtColor(
+            cv2.resize(cropped, (160, 90), interpolation=cv2.INTER_AREA),
+            cv2.COLOR_BGR2GRAY,
+        )
+        is_static = False
+        if prev_gray_thumb is not None:
+            diff = cv2.absdiff(gray_thumb, prev_gray_thumb)
+            mad = float(cv2.mean(diff)[0])
+            if mad < STATIC_FRAME_MAD_THRESHOLD and float(np.percentile(diff, 99)) < 30.0:
+                is_static = True
+
+        if is_static:
+            samples_reused += 1
+            merged_dets = prev_merged_dets
         else:
-            ocr_img = cropped
+            if scale < 1.0:
+                ocr_img = cv2.resize(
+                    cropped,
+                    (max(1, int(round(cropped.shape[1] * scale))), max(1, int(round(cropped.shape[0] * scale)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            else:
+                ocr_img = cropped
 
-        raw_dets = run_ocr(ocr_engine, ocr_img)
-        detections: List[Detection] = []
-        for (x1, y1, x2, y2), text, conf in raw_dets:
-            bx1, by1, bx2, by2 = x1 * inv_scale, y1 * inv_scale, x2 * inv_scale, y2 * inv_scale
-            detections.append(
-                Detection(bbox=(bx1, by1, bx2, by2), text=text, confidence=conf, line_height=max(1.0, by2 - by1))
-            )
+            raw_dets = run_ocr(ocr_engine, ocr_img)
+            detections: List[Detection] = []
+            for (x1, y1, x2, y2), text, conf in raw_dets:
+                bx1, by1, bx2, by2 = x1 * inv_scale, y1 * inv_scale, x2 * inv_scale, y2 * inv_scale
+                detections.append(
+                    Detection(bbox=(bx1, by1, bx2, by2), text=text, confidence=conf, line_height=max(1.0, by2 - by1))
+                )
 
-        merged_dets = merge_multiline_detections(detections)
+            merged_dets = merge_multiline_detections(detections)
+            prev_gray_thumb = gray_thumb
+            prev_merged_dets = merged_dets
 
         # Close tracks that exceeded 1-sample gap tolerance
         still_open: List[SignTrack] = []
@@ -690,9 +717,13 @@ def scan_video_for_tracks(
 
         if scan_end < 10**8:
             pct = 5 + int(55.0 * (frame_idx - scan_start) / max(1, scan_end - scan_start))
-            if pct >= last_reported_pct + 2:
+            if pct >= last_reported_pct + 1 or samples_seen % 10 == 0:
                 last_reported_pct = pct
-                progress_fn(pct, f"Scanning frame {frame_idx}/{scan_end} ({len(open_tracks) + len(closed_tracks)} tracks)...")
+                reuse_pct = int(round(100.0 * samples_reused / max(1, samples_seen)))
+                progress_fn(
+                    pct,
+                    f"Frame {frame_idx}/{scan_end} ({len(open_tracks) + len(closed_tracks)} tracks, {reuse_pct}% skipped)",
+                )
 
         frame_idx += 1
 
