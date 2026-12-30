@@ -247,3 +247,137 @@ def test_filter_watermarks() -> None:
     )
     kept = worker.filter_watermarks([wm, sign], video_w=640, video_h=360, scanned_frames=100)
     assert [t.track_id for t in kept] == [2]
+
+
+def test_user_config_preserves_existing_keys(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "aegisub" / "config" / "aegisub-sign-hunter.json"
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text(json.dumps({"worker_path": "/opt/sign_hunter_worker", "frame_step": 6}), encoding="utf-8")
+
+    worker.save_user_config(
+        {"gemini_api_key": "abc-123", "frame_step": 4, "ignore_bottom_pct": 18, "target_style": "Sign_AR_2"},
+        config_path=cfg_path,
+    )
+    loaded = worker.load_user_config(cfg_path)
+    assert loaded["worker_path"] == "/opt/sign_hunter_worker"
+    assert loaded["gemini_api_key"] == "abc-123"
+    assert loaded["frame_step"] == 4
+    assert loaded["ignore_bottom_pct"] == 18
+    assert loaded["target_style"] == "Sign_AR_2"
+
+
+def test_timestamp_helpers_and_ass_export(tmp_path: Path) -> None:
+    assert worker.ms_to_timestamp(0) == "00:00:00.00"
+    assert worker.ms_to_timestamp(120000) == "00:02:00.00"
+    assert worker.timestamp_to_ms("00:02:00.00") == 120000
+    assert worker.timestamp_to_ms("01:30.50") == 90500
+    assert worker.timestamp_to_ms("12.25") == 12250
+    assert worker.ms_to_ass_time(5005) == "0:00:05.00"
+
+    ass_file = tmp_path / "exported.ass"
+    events = [
+        {
+            "start_frame": 24,
+            "end_frame": 71,
+            "start_ms": 1000,
+            "end_ms": 3000,
+            "center_x": 960,
+            "center_y": 240,
+            "arabic_text": "الفصل الأول\nبداية الرحلة",
+            "original_text": "第一話\n旅の始まり",
+            "estimated_fs": 64,
+            "estimated_color": "#FFFFFF",
+        }
+    ]
+    worker.export_events_to_ass(events, ass_file, play_res_x=1920, play_res_y=1080, target_style="Sign_AR")
+    content = ass_file.read_text(encoding="utf-8")
+    assert "PlayResX: 1920" in content
+    assert "Style: Sign_AR,Arial," in content
+    assert ",-1\n" in content
+    assert "Dialogue: 0,0:00:01.00,0:00:03.00,Sign_AR,,0,0,0,orig:第一話 旅の始まり | fs:64 | color:#FFFFFF,{\\an5\\pos(960,240)}الفصل الأول\\Nبداية الرحلة" in content
+
+
+def test_gui_dual_mode_standalone_and_aegisub_bridge(tmp_path: Path) -> None:
+    import tkinter as tk
+
+    cfg_path = tmp_path / "cfg.json"
+    out_path = tmp_path / "bridge_out.json"
+    video_path = tmp_path / "preview.mp4"
+    _make_synthetic_video(video_path, num_frames=20)
+
+    # 1. Standalone mode
+    root_sa = tk.Tk()
+    root_sa.withdraw()
+    app_sa = worker.SignHunterStudioApp(root_sa, aegisub_payload=None, config_path=cfg_path)
+    assert app_sa.aegisub_mode is False
+    assert app_sa.primary_action_btn.cget("text") == "Export .ass File..."
+    assert str(app_sa.start_time_entry.cget("state")) == "disabled"
+    app_sa.limit_range_var.set(True)
+    app_sa._toggle_time_range_fields()
+    assert str(app_sa.start_time_entry.cget("state")) == "normal"
+    root_sa.destroy()
+
+    # 2. Aegisub bridge mode
+    root_br = tk.Tk()
+    root_br.withdraw()
+    payload = {
+        "video": str(video_path),
+        "output": str(out_path),
+        "play_res_x": 1920,
+        "play_res_y": 1080,
+        "fps": 24.0,
+        "start_ms": 1000,
+        "end_ms": 5000,
+    }
+    app_br = worker.SignHunterStudioApp(root_br, aegisub_payload=payload, config_path=cfg_path)
+    assert app_br.aegisub_mode is True
+    assert app_br.primary_action_btn.cget("text") == "Insert into Aegisub"
+    assert app_br.video_var.get() == str(video_path)
+    assert app_br.start_time_var.get() == "00:00:01.00"
+    assert app_br.end_time_var.get() == "00:00:05.00"
+
+    # Populate review table, update overlay, delete second row, edit first row, insert into Aegisub
+    app_br.events = [
+        {
+            "start_frame": 24,
+            "end_frame": 48,
+            "start_ms": 1000,
+            "end_ms": 2000,
+            "center_x": 960,
+            "center_y": 240,
+            "original_text": "CHAPTER 1",
+            "arabic_text": "الفصل ١",
+            "estimated_fs": 50,
+            "estimated_color": "#FFFFFF",
+        },
+        {
+            "start_frame": 60,
+            "end_frame": 80,
+            "start_ms": 2500,
+            "end_ms": 3333,
+            "center_x": 400,
+            "center_y": 150,
+            "original_text": "DELETE ME",
+            "arabic_text": "احذفني",
+            "estimated_fs": 40,
+            "estimated_color": "#FFFFFF",
+        },
+    ]
+    app_br._refresh_table()
+    assert len(app_br.tree.get_children()) == 2
+    app_br.tree.selection_set("1")
+    app_br._on_delete_selected()
+    assert len(app_br.events) == 1
+    assert app_br.events[0]["original_text"] == "CHAPTER 1"
+    app_br.events[0]["arabic_text"] = "الفصل الأول"
+    app_br._refresh_table()
+    app_br.ignore_bottom_var.set("30")
+    app_br.target_style_var.set("Sign_AR_Studio")
+    app_br._on_insert_into_aegisub()
+
+    assert out_path.is_file()
+    written = json.loads(out_path.read_text(encoding="utf-8"))
+    assert written["target_style"] == "Sign_AR_Studio"
+    assert len(written["events"]) == 1
+    assert written["events"][0]["arabic_text"] == "الفصل الأول"
+

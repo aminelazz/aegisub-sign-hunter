@@ -432,7 +432,25 @@ local function save_config(cfg, custom_path)
     if dir and dir ~= "" then
         ensure_dir(dir)
     end
-    local merged = merge_config(cfg)
+    local merged = copy_defaults()
+    local existing_f = io.open(path, "rb")
+    if existing_f then
+        local existing_raw = existing_f:read("*a")
+        existing_f:close()
+        if existing_raw and existing_raw ~= "" then
+            local ok, decoded = pcall(json.decode, existing_raw)
+            if ok and type(decoded) == "table" then
+                for k, v in pairs(decoded) do
+                    merged[k] = v
+                end
+            end
+        end
+    end
+    if type(cfg) == "table" then
+        for k, v in pairs(cfg) do
+            merged[k] = v
+        end
+    end
     local encoded = json.encode(merged)
     local f, err = io.open(path, "wb")
     if not f then
@@ -505,6 +523,23 @@ local function build_worker_command(worker_path, job_path, output_path, err_path
     parts[#parts + 1] = quote_arg(job_path)
     parts[#parts + 1] = "--output"
     parts[#parts + 1] = quote_arg(output_path)
+
+    local cmd = table.concat(parts, " ") .. " 2>" .. quote_arg(err_path)
+    if is_windows then
+        -- cmd.exe strips the outermost pair of quotes when multiple quoted args exist
+        cmd = '"' .. cmd .. '"'
+    end
+    return cmd
+end
+
+local function build_aegisub_command(worker_path, payload_path, err_path)
+    local parts = {}
+    if worker_path:lower():match("%.py$") then
+        parts[#parts + 1] = is_windows and "python" or "python3"
+    end
+    parts[#parts + 1] = quote_arg(worker_path)
+    parts[#parts + 1] = "--aegisub"
+    parts[#parts + 1] = quote_arg(payload_path)
 
     local cmd = table.concat(parts, " ") .. " 2>" .. quote_arg(err_path)
     if is_windows then
@@ -617,6 +652,26 @@ local function get_selected_frame_range(subtitles, sel)
         end
     end
     return nil, nil
+end
+
+local function get_selected_time_range(subtitles, sel)
+    if not sel or #sel == 0 then
+        return nil, nil
+    end
+    local min_ms = nil
+    local max_ms = nil
+    for i = 1, #sel do
+        local line = subtitles[sel[i]]
+        if line and line.class == "dialogue" then
+            if min_ms == nil or line.start_time < min_ms then
+                min_ms = line.start_time
+            end
+            if max_ms == nil or line.end_time > max_ms then
+                max_ms = line.end_time
+            end
+        end
+    end
+    return min_ms, max_ms
 end
 
 -- =============================================================================
@@ -824,25 +879,15 @@ end
 local function build_dialog_config(cfg)
     return {
         { class = "label", x = 0, y = 0, width = 1, height = 1, label = "Worker Path (.py / .exe / bin):" },
-        { class = "edit",  x = 1, y = 0, width = 3, height = 1, name = "worker_path", value = cfg.worker_path },
-
-        { class = "label", x = 0, y = 1, width = 1, height = 1, label = "Gemini API Key:" },
-        { class = "edit",  x = 1, y = 1, width = 3, height = 1, name = "gemini_api_key", value = cfg.gemini_api_key },
-
-        { class = "label", x = 0, y = 2, width = 1, height = 1, label = "Gemini Model:" },
-        { class = "edit",  x = 1, y = 2, width = 3, height = 1, name = "gemini_model", value = cfg.gemini_model },
-
-        { class = "label",   x = 0, y = 3, width = 1, height = 1, label = "Frame Scan Step:" },
-        { class = "intedit", x = 1, y = 3, width = 1, height = 1, name = "frame_step", min = 1, max = 120, value = cfg.frame_step },
-
-        { class = "label",   x = 2, y = 3, width = 1, height = 1, label = "Ignore Bottom Zone (%):" },
-        { class = "intedit", x = 3, y = 3, width = 1, height = 1, name = "ignore_bottom_pct", min = 0, max = 80, value = cfg.ignore_bottom_pct },
-
-        { class = "label", x = 0, y = 4, width = 1, height = 1, label = "Target Arabic Style Name:" },
-        { class = "edit",  x = 1, y = 4, width = 3, height = 1, name = "target_style", value = cfg.target_style },
-
-        { class = "checkbox", x = 0, y = 5, width = 2, height = 1, name = "send_thumbnails", label = "Send cropped sign thumbnails to Gemini", value = cfg.send_thumbnails },
-        { class = "checkbox", x = 2, y = 5, width = 2, height = 1, name = "scan_selected_only", label = "Scan selected lines range only", value = cfg.scan_selected_only },
+        { class = "edit",  x = 1, y = 0, width = 3, height = 1, name = "worker_path", value = cfg.worker_path or "" },
+        {
+            class = "label",
+            x = 0,
+            y = 1,
+            width = 4,
+            height = 1,
+            label = "Click 'Launch Sign Hunter Studio' to configure scan options, preview the ignored zone, review Arabic translations, and insert lines.",
+        },
     }
 end
 
@@ -851,15 +896,6 @@ local function apply_dialog_results(cfg, res)
         return cfg
     end
     cfg.worker_path = tostring(res.worker_path or ""):gsub("^%s+", ""):gsub("%s+$", "")
-    cfg.gemini_api_key = tostring(res.gemini_api_key or ""):gsub("^%s+", ""):gsub("%s+$", "")
-    local model = tostring(res.gemini_model or ""):gsub("^%s+", ""):gsub("%s+$", "")
-    cfg.gemini_model = (model ~= "") and model or DEFAULT_CONFIG.gemini_model
-    cfg.frame_step = math.max(1, math.min(120, math.floor(tonumber(res.frame_step) or DEFAULT_CONFIG.frame_step)))
-    cfg.ignore_bottom_pct = math.max(0, math.min(80, math.floor(tonumber(res.ignore_bottom_pct) or DEFAULT_CONFIG.ignore_bottom_pct)))
-    local style = tostring(res.target_style or ""):gsub("^%s+", ""):gsub("%s+$", "")
-    cfg.target_style = (style ~= "") and style or DEFAULT_CONFIG.target_style
-    cfg.send_thumbnails = (res.send_thumbnails == true)
-    cfg.scan_selected_only = (res.scan_selected_only == true)
     return cfg
 end
 
@@ -878,8 +914,8 @@ end
 local function run_sign_hunter(subtitles, sel)
     math.randomseed(os.time())
     local cfg = load_config()
-    local buttons = { "Run", "Browse...", "Save & Close", "Cancel" }
-    local button_ids = { ok = "Run", cancel = "Cancel" }
+    local buttons = { "Launch Sign Hunter Studio", "Browse...", "Cancel" }
+    local button_ids = { ok = "Launch Sign Hunter Studio", cancel = "Cancel" }
 
     while true do
         local btn, res = aegisub.dialog.display(build_dialog_config(cfg), buttons, button_ids)
@@ -903,12 +939,9 @@ local function run_sign_hunter(subtitles, sel)
             if chosen and chosen ~= "" then
                 cfg.worker_path = chosen
             end
-            save_config(cfg)
-        elseif btn == "Save & Close" then
-            save_config(cfg)
-            return
-        elseif btn == "Run" then
-            save_config(cfg)
+            save_config({ worker_path = cfg.worker_path })
+        elseif btn == "Launch Sign Hunter Studio" then
+            save_config({ worker_path = cfg.worker_path })
             if cfg.worker_path == "" then
                 show_message("Sign Hunter", "Please specify or browse to sign_hunter_worker.py (or compiled executable).")
             else
@@ -918,116 +951,87 @@ local function run_sign_hunter(subtitles, sel)
     end
 
     local video_path = get_video_path(subtitles)
-    if not video_path or video_path == "" then
-        show_message("Sign Hunter", "No video is currently loaded in Aegisub.\nPlease open a video file and try again.")
-        return
-    end
-
     local play_res_x, play_res_y = get_play_res(subtitles)
     local fps = estimate_fps()
-    local start_frame, end_frame = nil, nil
-    if cfg.scan_selected_only then
-        start_frame, end_frame = get_selected_frame_range(subtitles, sel)
-    end
+    local start_ms, end_ms = get_selected_time_range(subtitles, sel)
 
     local stem = make_temp_stem()
-    local job_path = stem .. "_job.json"
+    local payload_path = stem .. "_aegisub.json"
     local output_path = stem .. "_out.json"
     local err_path = stem .. "_err.log"
 
-    local job_payload = {
-        video = video_path,
-        api_key = cfg.gemini_api_key,
-        model = cfg.gemini_model,
-        frame_step = cfg.frame_step,
-        ignore_bottom_pct = cfg.ignore_bottom_pct,
+    local bridge_payload = {
+        video = video_path or "",
+        output = output_path,
         play_res_x = play_res_x,
         play_res_y = play_res_y,
         fps = fps,
-        send_thumbnails = cfg.send_thumbnails,
     }
-    if start_frame ~= nil and end_frame ~= nil then
-        job_payload.start_frame = start_frame
-        job_payload.end_frame = end_frame
+    if start_ms ~= nil and end_ms ~= nil then
+        bridge_payload.start_ms = start_ms
+        bridge_payload.end_ms = end_ms
     end
 
-    local wrote, write_err = write_file(job_path, json.encode(job_payload))
+    local wrote, write_err = write_file(payload_path, json.encode(bridge_payload))
     if not wrote then
-        show_message("Sign Hunter", "Failed to write temporary job file:\n" .. tostring(write_err))
+        show_message("Sign Hunter", "Failed to write temporary bridge payload:\n" .. tostring(write_err))
         return
     end
 
-    local cmd = build_worker_command(cfg.worker_path, job_path, output_path, err_path)
+    local cmd = build_aegisub_command(cfg.worker_path, payload_path, err_path)
     if aegisub.progress then
-        aegisub.progress.title("Sign Hunter (Arabic)")
-        aegisub.progress.task("Starting sign detection worker...")
-        aegisub.progress.set(0)
+        aegisub.progress.title("Sign Hunter Studio")
+        aegisub.progress.task("Waiting for Sign Hunter Studio...")
     end
 
     local pipe, popen_err = io.popen(cmd, "r")
     if not pipe then
-        os.remove(job_path)
+        os.remove(payload_path)
         os.remove(output_path)
         os.remove(err_path)
-        show_message("Sign Hunter", "Failed to launch worker:\n" .. tostring(popen_err))
+        show_message("Sign Hunter", "Failed to launch Sign Hunter Studio:\n" .. tostring(popen_err))
         return
     end
 
-    local cancelled = false
-    for line in pipe:lines() do
-        if aegisub.progress and aegisub.progress.is_cancelled() then
-            cancelled = true
-            break
-        end
-        if line:sub(1, 1) == "{" then
-            local ok, msg = pcall(json.decode, line)
-            if ok and type(msg) == "table" and msg.type == "progress" then
-                if aegisub.progress then
-                    if type(msg.percent) == "number" then
-                        aegisub.progress.set(math.max(0, math.min(100, msg.percent)))
-                    end
-                    if type(msg.message) == "string" then
-                        aegisub.progress.task(msg.message)
-                    end
-                end
-            end
-        end
-    end
-
+    -- Block until the Studio GUI window closes
+    pipe:read("*a")
     pipe:close()
 
     local out_raw = read_file(output_path)
     local err_raw = read_file(err_path) or ""
 
-    os.remove(job_path)
+    os.remove(payload_path)
     os.remove(output_path)
     os.remove(err_path)
 
-    if cancelled then
-        aegisub.cancel()
-        return
-    end
-
     if not out_raw or out_raw == "" then
-        local detail = (err_raw ~= "") and err_raw or "Worker exited without producing output."
-        show_message("Sign Hunter Error", "Sign Hunter worker failed:\n\n" .. detail)
+        if err_raw ~= "" then
+            show_message("Sign Hunter Error", "Sign Hunter Studio encountered an error:\n\n" .. err_raw)
+        else
+            aegisub.cancel()
+        end
         return
     end
 
     local ok, result = pcall(json.decode, out_raw)
     if not ok or type(result) ~= "table" or type(result.events) ~= "table" then
-        show_message("Sign Hunter Error", "Failed to parse worker output JSON:\n\n" .. tostring(result))
+        show_message("Sign Hunter Error", "Failed to parse Sign Hunter Studio output JSON:\n\n" .. tostring(result))
         return
     end
 
     local events = result.events
     if #events == 0 then
-        show_message("Sign Hunter", "Scan complete. No on-screen signs were detected.")
         return
     end
 
-    ensure_style(subtitles, cfg.target_style, play_res_y)
-    local new_sel = insert_sign_events(subtitles, events, cfg.target_style)
+    local latest_cfg = load_config()
+    local style_name = result.target_style or latest_cfg.target_style or DEFAULT_CONFIG.target_style
+    if style_name == "" then
+        style_name = DEFAULT_CONFIG.target_style
+    end
+
+    ensure_style(subtitles, style_name, play_res_y)
+    local new_sel = insert_sign_events(subtitles, events, style_name)
     aegisub.set_undo_point("Sign Hunter (Arabic)")
 
     return new_sel
@@ -1047,6 +1051,9 @@ return {
     ensure_style = ensure_style,
     insert_sign_events = insert_sign_events,
     build_worker_command = build_worker_command,
+    build_aegisub_command = build_aegisub_command,
+    get_selected_time_range = get_selected_time_range,
+    build_dialog_config = build_dialog_config,
     resolve_event_times = resolve_event_times,
     run_sign_hunter = run_sign_hunter,
 }

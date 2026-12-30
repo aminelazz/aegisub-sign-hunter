@@ -51,9 +51,11 @@ jobs:
           - os: windows-latest
             artifact_name: aegisub-sign-hunter-windows
             bin_name: sign_hunter_worker.exe
+            pyinstaller_extra: --windowed
           - os: ubuntu-latest
             artifact_name: aegisub-sign-hunter-linux
             bin_name: sign_hunter_worker
+            pyinstaller_extra: ''
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -80,6 +82,7 @@ jobs:
             --onefile \
             --clean \
             --noconfirm \
+            ${{ matrix.pyinstaller_extra }} \
             --name sign_hunter_worker \
             --collect-data rapidocr \
             --collect-submodules rapidocr \
@@ -88,6 +91,8 @@ jobs:
             --hidden-import cv2 \
             --hidden-import google.genai \
             --hidden-import rapidocr \
+            --hidden-import tkinter \
+            --hidden-import PIL.ImageTk \
             sign_hunter_worker.py
 
       - name: Smoke-test compiled executable offline

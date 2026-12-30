@@ -4,15 +4,16 @@ An **Aegisub Automation 4** Lua macro (`sign_hunter.lua`) paired with a CPU-frie
 
 ## Features
 
-- **Cross-platform Aegisub GUI (`sign_hunter.lua`)**
+- **Dual-Mode Tkinter GUI (`Sign Hunter Studio` in `sign_hunter_worker.py`)**
+  - **Aegisub Bridge Mode (`--aegisub <payload.json>`)**: Launched from Aegisub with the active video path and optional selected-line time range pre-filled; click **Insert into Aegisub** after reviewing/editing detected signs.
+  - **Standalone Mode (no CLI args)**: Double-click the executable or run `python sign_hunter_worker.py` to pick any video (`*.mp4;*.mkv;*.avi;*.mov`) and click **Export .ass File...**.
+  - Optional **Limit to Time Range** (`Start Time` / `End Time`), live **Ignored Bottom Zone Preview** canvas with shaded red overlay, background scan thread with **Start Sign Hunt** / **Cancel** + progress bar, and an interactive **Results Review Table** (`ttk.Treeview`) supporting double-click Arabic editing and row deletion.
+- **Simplified Aegisub Launcher (`sign_hunter.lua`)**
   - Pure Lua 5.1 with zero external Lua dependencies (embedded UTF-8 JSON codec).
   - Persistent config saved automatically to:
     - **Windows:** `%APPDATA%\aegisub\config\aegisub-sign-hunter.json`
     - **Linux / macOS:** `~/.config/aegisub/config/aegisub-sign-hunter.json`
-  - **Browse...** file picker for `sign_hunter_worker.py` or prebuilt standalone executables.
-  - Configurable **Gemini API Key**, **Gemini Model** (default `gemini-3.5-flash-lite`), **Frame Scan Step** (default `6`), **Ignore Bottom Dialogue Zone (%)** (default `22`), and **Target Arabic Style Name** (default `Sign_AR`).
-  - Optional **Send cropped sign thumbnails to Gemini** and **Scan selected lines range only**.
-  - Live progress updates and Cancel support inside Aegisub.
+  - **Worker Path** + **Browse...** (`*.py;*.exe;*`) and **Launch Sign Hunter Studio** button.
   - Auto-creates the target style (`Encoding = -1`, Arabic-friendly defaults) if missing.
   - VFR-safe timing via `aegisub.ms_from_frame()` on frame-accurate boundaries.
   - Preserves all existing lines and inserts new guide lines chronologically with `orig:<text> | fs:<size> | color:<hex>` in the `Effect` field.

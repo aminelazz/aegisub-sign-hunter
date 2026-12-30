@@ -174,3 +174,56 @@ def test_lua_style_autocreation_and_chronological_insertion() -> None:
     print("INSERT_OK")
     '''
     assert "INSERT_OK" in _run_lua(code)
+
+
+def test_lua_simplified_dialog_aegisub_command_and_config_merge(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "aegisub-sign-hunter.json"
+    code = f'''
+    local mod = dofile("sign_hunter.lua")
+
+    -- Simplified dialog should only expose worker_path input
+    local dlg = mod.build_dialog_config({{ worker_path = "/opt/sign_hunter_worker" }})
+    local names = {{}}
+    for _, ctrl in ipairs(dlg) do
+        if ctrl.name then names[ctrl.name] = true end
+    end
+    assert(names.worker_path == true, "Missing worker_path field")
+    assert(names.gemini_api_key == nil, "gemini_api_key should live in Studio GUI now")
+    assert(names.frame_step == nil, "frame_step should live in Studio GUI now")
+
+    -- Build --aegisub bridge command
+    local py_cmd = mod.build_aegisub_command("/path/to/sign_hunter_worker.py", "/tmp/p.json", "/tmp/e.log")
+    assert(py_cmd:find("python3", 1, true) ~= nil)
+    assert(py_cmd:find("--aegisub", 1, true) ~= nil)
+    assert(py_cmd:find("/tmp/p.json", 1, true) ~= nil)
+
+    local bin_cmd = mod.build_aegisub_command("/opt/sign_hunter_worker", "/tmp/p.json", "/tmp/e.log")
+    assert(bin_cmd:find("python3", 1, true) == nil)
+    assert(bin_cmd:find("--aegisub", 1, true) ~= nil)
+
+    -- save_config must preserve Studio-saved settings when Lua only updates worker_path
+    local target = "{cfg_file.as_posix()}"
+    mod.save_config({{
+        worker_path = "/old/path",
+        gemini_api_key = "keep-me",
+        target_style = "Sign_AR_Keep",
+        ignore_bottom_pct = 25,
+    }}, target)
+    mod.save_config({{ worker_path = "/new/path" }}, target)
+    local loaded = mod.load_config(target)
+    assert(loaded.worker_path == "/new/path")
+    assert(loaded.gemini_api_key == "keep-me")
+    assert(loaded.target_style == "Sign_AR_Keep")
+    assert(loaded.ignore_bottom_pct == 25)
+
+    -- Selected time range helper
+    local subs = {{
+        {{ class = "dialogue", start_time = 2000, end_time = 4500 }},
+        {{ class = "dialogue", start_time = 6000, end_time = 9000 }},
+    }}
+    local s, e = mod.get_selected_time_range(subs, {{1, 2}})
+    assert(s == 2000 and e == 9000)
+    print("BRIDGE_OK")
+    '''
+    assert "BRIDGE_OK" in _run_lua(code)
+
