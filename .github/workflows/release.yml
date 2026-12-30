@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+      - '[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      tag_version:
+        description: 'Version label for manual dry-run build (no GitHub Release published)'
+        required: false
+        default: '0.0.0-dev'
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag_version: ${{ steps.version.outputs.tag_version }}
+      is_tag: ${{ steps.version.outputs.is_tag }}
+    steps:
+      - name: Extract and validate version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            RAW_TAG="${GITHUB_REF_NAME}"
+            if [[ ! "${RAW_TAG}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Tag '${RAW_TAG}' does not match v*.*.* or X.Y.Z"
+              exit 1
+            fi
+            CLEAN_VERSION="${RAW_TAG#v}"
+            echo "tag_version=${CLEAN_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "is_tag=true" >> "$GITHUB_OUTPUT"
+          else
+            INPUT_VER="${{ github.event.inputs.tag_version }}"
+            CLEAN_VERSION="${INPUT_VER#v}"
+            if [[ -z "${CLEAN_VERSION}" ]]; then
+              CLEAN_VERSION="0.0.0-dev"
+            fi
+            echo "tag_version=${CLEAN_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: aegisub-sign-hunter-windows
+            bin_name: sign_hunter_worker.exe
+          - os: ubuntu-latest
+            artifact_name: aegisub-sign-hunter-linux
+            bin_name: sign_hunter_worker
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Python dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Pre-fetch RapidOCR Japanese/English ONNX models
+        run: python sign_hunter_worker.py --prefetch-models
+
+      - name: Build standalone executable with PyInstaller
+        shell: bash
+        run: |
+          pyinstaller \
+            --onefile \
+            --clean \
+            --noconfirm \
+            --name sign_hunter_worker \
+            --collect-data rapidocr \
+            --collect-submodules rapidocr \
+            --collect-data onnxruntime \
+            --hidden-import onnxruntime \
+            --hidden-import cv2 \
+            --hidden-import google.genai \
+            --hidden-import rapidocr \
+            sign_hunter_worker.py
+
+      - name: Smoke-test compiled executable offline
+        shell: bash
+        run: "./dist/${{ matrix.bin_name }} --self-test"
+
+      - name: Package Windows release archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path package | Out-Null
+          Copy-Item "dist/${{ matrix.bin_name }}" "package/${{ matrix.bin_name }}"
+          Copy-Item "sign_hunter.lua" "package/sign_hunter.lua"
+          Copy-Item "README.md" "package/README.md"
+          Copy-Item "LICENSE" "package/LICENSE"
+          Compress-Archive -Path "package/*" -DestinationPath "${{ matrix.artifact_name }}.zip" -Force
+
+      - name: Package Linux release archive
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p package
+          cp "dist/${{ matrix.bin_name }}" "package/${{ matrix.bin_name }}"
+          chmod +x "package/${{ matrix.bin_name }}"
+          cp sign_hunter.lua README.md LICENSE package/
+          cd package && zip -9 "../${{ matrix.artifact_name }}.zip" ./*
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_name }}.zip
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.is_tag == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: aegisub-sign-hunter v${{ needs.prepare.outputs.tag_version }}
+          generate_release_notes: true
+          files: |
+            artifacts/aegisub-sign-hunter-windows/aegisub-sign-hunter-windows.zip
+            artifacts/aegisub-sign-hunter-linux/aegisub-sign-hunter-linux.zip

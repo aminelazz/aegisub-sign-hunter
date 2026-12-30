@@ -1,0 +1,20 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# PyInstaller
+build/
+dist/
+*.spec
+
+# Local config & temp artifacts
+aegisub-sign-hunter.json
+*.tmp
+*.log
+*.mp4
+*.mkv
+*.avi
